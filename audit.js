@@ -167,7 +167,70 @@ const PLATFORMS = [
   ['WordPress', /\/wp-content\/|\/wp-includes\//i],
 ];
 
-export async function auditWebsite(input) {
+
+const TYPE_LABELS = {
+  local: 'Local business',
+  ecommerce: 'Online store',
+  portfolio: 'Portfolio or personal site',
+  saas: 'Software or app',
+};
+
+/**
+ * Work out what kind of site this is. The same finding means different
+ * things depending: a missing phone number is fatal for a body shop and
+ * irrelevant for a portfolio.
+ */
+function detectType(html, visible) {
+  const scores = { local: 0, ecommerce: 0, portfolio: 0, saas: 0 };
+  const why = [];
+  const bump = (k, n, reason) => { scores[k] += n; if (reason) why.push(reason); };
+
+  if (/"@type"\s*:\s*"(Product|Offer|AggregateOffer)"/i.test(html)) bump('ecommerce', 5, 'product schema markup');
+  const localSchema = html.match(/"@type"\s*:\s*"(LocalBusiness|Restaurant|Store|AutoRepair|Dentist|MedicalBusiness|HealthAndBeautyBusiness|ProfessionalService|HomeAndConstructionBusiness)"/i);
+  if (localSchema) bump('local', 5, `${localSchema[1]} schema markup`);
+  if (/"@type"\s*:\s*"SoftwareApplication"/i.test(html)) bump('saas', 5, 'software schema markup');
+  if (/"@type"\s*:\s*"Person"/i.test(html) && !/"@type"\s*:\s*"(Product|LocalBusiness)"/i.test(html)) {
+    bump('portfolio', 3, 'person schema markup');
+  }
+
+  if (/cdn\.shopify\.com|Shopify\.theme|woocommerce|bigcommerce|snipcart|\/cart\/add/i.test(html)) bump('ecommerce', 4, 'a storefront platform');
+  if (/\b(add to cart|add to bag|shopping cart|proceed to checkout|view cart)\b/i.test(visible)) bump('ecommerce', 3, 'cart and checkout wording');
+  if (/\$\s?\d{1,3}(?:[.,]\d{2})\b/.test(visible) && /\b(buy|shop|order)\b/i.test(visible)) bump('ecommerce', 2, 'listed prices with buy wording');
+
+  const hasTel = /href=["']tel:/i.test(html);
+  const hasAddr = /\b[A-Z]{2}\s*\d{5}\b/.test(html);
+  if (hasTel && hasAddr) bump('local', 3, 'a phone number and street address');
+  if (/google\.com\/maps|maps\.google/i.test(html)) bump('local', 2, 'an embedded map');
+  if (/\b(hours|open today|mon(day)?\s*[-–]\s*fri|book (an )?appointment|schedule (a |an )?(visit|appointment|consultation)|walk[- ]ins)\b/i.test(visible)) {
+    bump('local', 3, 'opening hours or appointment booking');
+  }
+  if (/\b(serving|proudly serving|areas we serve|service area)\b/i.test(visible)) bump('local', 2, 'a stated service area');
+
+  if (/\b(start (your )?free trial|sign up free|get started free|book a demo|request a demo|no credit card required)\b/i.test(visible)) {
+    bump('saas', 4, 'trial or demo calls to action');
+  }
+  if (/\b(per month|\/mo\b|per user|pricing plans|billed annually)\b/i.test(visible)) bump('saas', 2, 'subscription pricing language');
+  if (/href=["'][^"']*\b(login|sign-?in|app\.|dashboard)/i.test(html)) bump('saas', 2, 'a login or app link');
+
+  if (/\b(my portfolio|selected work|my work|case studies|about me|i'm a |i am a |hire me|resume|curriculum vitae)\b/i.test(visible)) {
+    bump('portfolio', 3, 'portfolio or personal wording');
+  }
+  if (/\b(freelance|available for work|get in touch)\b/i.test(visible) && !hasAddr) bump('portfolio', 2, 'freelance or personal framing');
+
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const [top, topScore] = ranked[0];
+  const second = ranked[1]?.[1] ?? 0;
+
+  if (topScore < 3) return { type: 'local', confidence: 'low', why: [], auto: true };
+  return {
+    type: top,
+    confidence: topScore >= 5 && topScore - second >= 3 ? 'high' : 'medium',
+    why: [...new Set(why)].slice(0, 3),
+    auto: true,
+  };
+}
+
+export async function auditWebsite(input, typeOverride = '') {
   let target = String(input || '').trim();
   if (!target) return { error: 'Give me a website address to look at.' };
   if (!/^https?:\/\//i.test(target)) target = 'https://' + target;
@@ -203,6 +266,22 @@ export async function auditWebsite(input) {
     .trim();
   const scriptSrcs = (html.match(/<script[^>]*src=/gi) || []).length;
   const isShell = visible.length < 600 && scriptSrcs > 0;
+
+  // ---- What kind of site is this?
+  const validTypes = ['local', 'ecommerce', 'portfolio', 'saas'];
+  const detected = detectType(html, visible);
+  let siteType = detected.type;
+  if (validTypes.includes(typeOverride)) {
+    siteType = typeOverride;
+    detected.auto = false;
+  }
+  if (siteType === 'portfolio') {
+    cats.contact.weight = 8; cats.search.weight = 12; cats.design.weight = 18;
+  } else if (siteType === 'ecommerce') {
+    cats.speed.weight = 30; cats.contact.weight = 12; cats.search.weight = 18;
+  } else if (siteType === 'saas') {
+    cats.contact.weight = 10; cats.copy.weight = 16; cats.design.weight = 16;
+  }
 
   // ---- Speed
   const assetUrls = [...html.matchAll(/<(?:script[^>]+src|link[^>]+href)=["']([^"']+\.(?:js|css)[^"']*)["']/gi)]
@@ -329,6 +408,12 @@ export async function auditWebsite(input) {
   if (isShell) {
     add('contact', 'warn', 5, "Couldn't check the phone link",
       "Because this page renders with JavaScript, an automated pass can't confirm whether tap-to-call exists.");
+  } else if (!tel && siteType === 'portfolio') {
+    add('contact', 'good', 0, 'No phone number, which is fine here',
+      'On a personal site a public phone number mostly invites spam. Email and a form are the right channels.');
+  } else if (!tel && siteType === 'saas') {
+    add('contact', 'warn', 4, 'No phone number',
+      'Optional for software, though buyers evaluating a paid tool often want to reach a human first.');
   } else if (!tel) {
     add('contact', 'bad', 14, 'Nobody can tap to call you',
       "There's no tap-to-call link on this page. On a phone, every extra step between someone and your number costs you calls.");
@@ -346,7 +431,7 @@ export async function auditWebsite(input) {
 
   const hasAddress = /\b[A-Z]{2}\s*\d{5}\b/.test(html) ||
     /\d{2,6}\s+[A-Z][A-Za-z.' ]{2,30}\s+(St|Street|Ave|Avenue|Blvd|Rd|Road|Dr|Drive|Way|Ln|Hwy|Pkwy)\b/.test(html);
-  if (!isShell && !hasAddress) {
+  if (!isShell && !hasAddress && !['portfolio', 'saas'].includes(siteType)) {
     add('contact', 'warn', 6, 'No address written on the page',
       "If your address only lives inside a map image, Google and AI tools can't read it. That matters for showing up in local searches.");
   }
@@ -414,6 +499,40 @@ export async function auditWebsite(input) {
     add('design', 'good', 0, 'Modern layout techniques', 'Built with current CSS rather than legacy workarounds.');
   }
 
+  // ---- Checks that only make sense for this kind of site
+  if (siteType === 'ecommerce') {
+    if (!/"@type"\s*:\s*"(Product|Offer)"/i.test(html)) {
+      add('search', 'bad', 8, 'Products have no structured data',
+        'Without product schema, Google cannot show your price, availability or rating in results. Competitors who have it take up more of the page.');
+    } else {
+      add('search', 'good', 0, 'Product data is marked up', 'Google can show price and availability in search results.');
+    }
+    if (!/\b(free shipping|returns|refund|money[- ]back|secure checkout|satisfaction guarantee)\b/i.test(visible)) {
+      add('copy', 'warn', 4, 'No shipping or returns reassurance',
+        'Shoppers look for returns, shipping and guarantee wording before entering a card. Not finding it is a common reason carts get abandoned.');
+    }
+  }
+  if (siteType === 'saas') {
+    if (!/\b(sign up|get started|start free|book a demo|request a demo|try it free)\b/i.test(visible)) {
+      add('copy', 'bad', 8, 'No obvious next step', 'There is no clear sign-up or demo call to action. Interested visitors have nothing to click.');
+    }
+    if (!/\b(pricing|per month|\/mo\b|free plan)\b/i.test(visible)) {
+      add('copy', 'warn', 4, 'Pricing is not mentioned', 'Buyers who cannot find pricing often assume it is expensive and leave rather than ask.');
+    }
+  }
+  if (siteType === 'portfolio') {
+    if (!/\b(work|project|case stud|portfolio|built|shipped)\b/i.test(visible)) {
+      add('copy', 'bad', 8, 'No work shown', 'A portfolio without visible projects asks someone to take your word for it. Show what you built.');
+    }
+    if (!/github\.com|gitlab\.com|linkedin\.com|dribbble\.com|behance\.net/i.test(html)) {
+      add('contact', 'warn', 4, 'No links to profiles elsewhere', 'Hiring managers look for GitHub or LinkedIn to verify what they are reading.');
+    }
+  }
+  if (siteType === 'local' && !/\b(hours|open|closed|mon(day)?|appointment|walk[- ]in)\b/i.test(visible)) {
+    add('contact', 'warn', 5, 'No opening hours on the page',
+      'Hours are one of the most looked-for things on a local business site, and a common reason someone calls instead of just showing up.');
+  }
+
   // ---- Score
   const order = { bad: 0, warn: 1, good: 2 };
   let score = 0;
@@ -434,6 +553,9 @@ export async function auditWebsite(input) {
       ? 'Nothing broken here. This is a well-built site.'
       : `${badCount} thing${badCount === 1 ? '' : 's'} on this page ${badCount === 1 ? 'is' : 'are'} costing you customers.`,
     platform,
+    site_type: siteType,
+    site_type_label: TYPE_LABELS[siteType],
+    detected,
     page_kb: totalKb,
     html_kb: htmlKb,
     seconds: res.seconds,

@@ -61,6 +61,22 @@ claude mcp add website-audit -- node "$(pwd)/index.js"
 
 Then ask: *"audit example.com"*.
 
+## It works out what kind of site it is
+
+A missing phone number is a serious finding for a body shop and a non-issue for a portfolio. So the tool works out whether it is looking at a local business, an online store, a portfolio, or a software product, and scores accordingly. It tells you what it decided and why:
+
+```
+Type: Local business — detected from AutoRepair schema markup
+```
+
+If it guesses wrong, pass the type yourself:
+
+```
+audit example.com as a portfolio
+```
+
+Online stores get product-schema and returns-policy checks. Software products get checked for a clear sign-up path and visible pricing. Portfolios get checked for shown work and profile links, and are not penalised for having no street address.
+
 ## What it checks
 
 Six categories, each weighted so one weak area cannot sink the whole score.

@@ -27,6 +27,7 @@ function asText(r) {
     `Website audit: ${r.url}`,
     `Score: ${r.score}/100 — ${r.headline}`,
     '',
+    `Type: ${r.site_type_label}${r.detected?.auto === false ? ' (you specified this)' : r.detected?.why?.length ? ` — detected from ${r.detected.why[0]}` : ''}`,
     `Platform: ${r.platform}`,
     `Page weight: ${r.page_kb} KB (${r.html_kb} KB of that is HTML)`,
     `Server response: ${r.seconds}s`,
@@ -64,10 +65,18 @@ server.registerTool(
         .min(3)
         .max(300)
         .describe('The website address to audit, for example "example.com" or "https://example.com".'),
+      type: z
+        .enum(['local', 'ecommerce', 'portfolio', 'saas'])
+        .optional()
+        .describe(
+          'What kind of site this is, which changes what counts as a problem. ' +
+          'Omit it and the type is worked out from the page. A missing phone number ' +
+          'is a serious finding for a local business and a non-issue for a portfolio.'
+        ),
     },
   },
-  async ({ url }) => {
-    const result = await auditWebsite(url);
+  async ({ url, type }) => {
+    const result = await auditWebsite(url, type ?? '');
     return {
       content: [{ type: 'text', text: asText(result) }],
       structuredContent: result.error ? undefined : result,
