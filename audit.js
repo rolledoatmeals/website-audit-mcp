@@ -247,12 +247,12 @@ export async function auditWebsite(input, typeOverride = '') {
   const htmlKb = Math.round(res.bytes / 1024);
 
   const cats = {
-    speed: { label: 'Speed', weight: 25, lost: 0, findings: [] },
-    mobile: { label: 'Phone experience', weight: 20, lost: 0, findings: [] },
-    search: { label: 'Getting found', weight: 15, lost: 0, findings: [] },
-    contact: { label: 'Getting in touch', weight: 16, lost: 0, findings: [] },
-    copy: { label: 'How the writing reads', weight: 12, lost: 0, findings: [] },
-    design: { label: 'How current it looks', weight: 12, lost: 0, findings: [] },
+    speed: { label: 'Speed', weight: 25, max: 45, lost: 0, findings: [] },
+    mobile: { label: 'Phone experience', weight: 20, max: 38, lost: 0, findings: [] },
+    search: { label: 'Getting found', weight: 15, max: 50, lost: 0, findings: [] },
+    contact: { label: 'Getting in touch', weight: 16, max: 50, lost: 0, findings: [] },
+    copy: { label: 'How the writing reads', weight: 12, max: 25, lost: 0, findings: [] },
+    design: { label: 'How current it looks', weight: 12, max: 20, lost: 0, findings: [] },
   };
   const add = (cat, level, cost, title, detail) => {
     cats[cat].findings.push({ level, title, detail });
@@ -616,9 +616,11 @@ export async function auditWebsite(input, typeOverride = '') {
   }
 
   const hasAnalytics = /googletagmanager|google-analytics|gtag\(|fbq\(|plausible|fathom|posthog/i.test(html);
+  // Reported, never scored. Missing analytics costs the owner visibility,
+  // not customers, and this tool only scores what a visitor actually hits.
   if (!hasAnalytics && siteType !== 'portfolio') {
-    add('search', 'warn', 5, 'Nothing is measuring this site',
-      'No analytics of any kind is installed, so there is no way to tell how many people visit, what they look at, or whether anything you change actually helps. You are flying blind.');
+    add('search', 'good', 0, 'No analytics installed',
+      'Worth adding, though it does not affect visitors. Without it there is no way to tell whether a change helped, so this is not counted against the score.');
   } else if (hasAnalytics) {
     add('search', 'good', 0, 'Traffic is being measured', "Analytics is installed, so the site's performance is visible.");
   }
@@ -627,7 +629,7 @@ export async function auditWebsite(input, typeOverride = '') {
   const order = { bad: 0, warn: 1, good: 2 };
   let score = 0;
   const categories = Object.entries(cats).map(([key, c]) => {
-    const pct = Math.max(0, 100 - Math.min(100, (c.lost * 100) / Math.max(1, c.weight)));
+    const pct = Math.max(0, 100 - Math.min(100, (c.lost * 100) / Math.max(1, c.max)));
     score += (c.weight * pct) / 100;
     c.findings.sort((a, b) => order[a.level] - order[b.level]);
     return { key, label: c.label, pct: Math.round(pct), findings: c.findings };
