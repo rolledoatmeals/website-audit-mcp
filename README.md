@@ -35,7 +35,7 @@ Requires Node 18 or newer.
 **Claude Code**
 
 ```bash
-claude mcp add website-audit -- npx -y website-audit-mcp
+claude mcp add website-audit -- npx -y github:rolledoatmeals/website-audit-mcp
 ```
 
 **Claude Desktop, Cursor, or anything else that speaks MCP** — add this to the config file:
@@ -45,10 +45,18 @@ claude mcp add website-audit -- npx -y website-audit-mcp
   "mcpServers": {
     "website-audit": {
       "command": "npx",
-      "args": ["-y", "website-audit-mcp"]
+      "args": ["-y", "github:rolledoatmeals/website-audit-mcp"]
     }
   }
 }
+```
+
+**Or clone it and run locally**
+
+```bash
+git clone https://github.com/rolledoatmeals/website-audit-mcp
+cd website-audit-mcp && npm install
+claude mcp add website-audit -- node "$(pwd)/index.js"
 ```
 
 Then ask: *"audit example.com"*.
