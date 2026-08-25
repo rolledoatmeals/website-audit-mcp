@@ -510,6 +510,77 @@ export async function auditWebsite(input, typeOverride = '') {
     add('design', 'good', 0, 'Modern layout techniques', 'Built with current CSS rather than legacy workarounds.');
   }
 
+  // ---- Things a browser notices that a page-level scan usually misses
+
+  // Mixed content: an HTTPS page pulling assets over HTTP. Browsers block or
+  // downgrade these, which is a common cause of "not secure" warnings on
+  // sites whose owners believe SSL is sorted.
+  if (res.secure) {
+    const mixed = [...html.matchAll(/(?:src|href)=["'](http:\/\/[^"']+)["']/gi)]
+      .map((m) => m[1])
+      .filter((u) => !/\.(xml|txt)$/i.test(u) && !u.includes('schema.org') && !u.includes('www.w3.org'));
+    const n = new Set(mixed).size;
+    if (n) {
+      add('contact', 'bad', 10, `${n} insecure resource${n === 1 ? '' : 's'} on a secure page`,
+        'The page loads over HTTPS but pulls files over plain HTTP. Browsers block those or drop the padlock, so visitors can see a security warning on a site you believe is secure.');
+    }
+  }
+
+  // Does the plain HTTP address reach HTTPS? Serving both splits search
+  // authority and leaves visitors on the insecure copy.
+  if (res.secure) {
+    const host = new URL(base).hostname;
+    const plain = await get(`http://${host}/`, { method: 'HEAD', timeout: 8000 });
+    if (plain && plain.status === 200 && !plain.secure) {
+      add('search', 'warn', 5, 'The insecure address still works',
+        `http://${host} loads without redirecting to the secure version. Google treats the two as separate sites, which splits your ranking between them.`);
+    }
+  }
+
+  // Favicon
+  let hasIcon = /<link[^>]+rel=["'][^"']*icon/i.test(html);
+  if (!hasIcon) {
+    const ico = await get(origin + '/favicon.ico', { method: 'HEAD', timeout: 5000 });
+    hasIcon = !!(ico && ico.status === 200);
+  }
+  if (!hasIcon) {
+    add('design', 'warn', 4, 'No icon in the browser tab',
+      'With no favicon the tab shows a blank page symbol. A small thing that reads as unfinished, and it takes minutes to fix.');
+  }
+
+  // Sample internal links
+  const internal = [...new Set(
+    [...html.matchAll(/<a[^>]+href=["']([^"'#]+)["']/gi)]
+      .map((m) => m[1])
+      .filter((h) => !/^(mailto:|tel:|javascript:|data:)/i.test(h))
+      .map((h) => absolute(base, h))
+      .filter((u) => {
+        if (!u || u === base) return false;
+        try { return new URL(u).hostname === new URL(base).hostname; } catch { return false; }
+      })
+  )].slice(0, 6);
+  const linkResults = await Promise.all(
+    internal.map((u) => get(u, { method: 'HEAD', timeout: 6000 }).catch(() => null))
+  );
+  const broken = internal.filter((_, i) => linkResults[i] && linkResults[i].status >= 400);
+  if (broken.length) {
+    const first = (() => { try { return new URL(broken[0]).pathname; } catch { return broken[0]; } })();
+    add('search', 'bad', 8, `${broken.length} link${broken.length === 1 ? '' : 's'} on this page ${broken.length === 1 ? 'is' : 'are'} broken`,
+      `Following ${broken.length === 1 ? 'it' : 'them'} lands on an error page. First one: ${first}. Visitors who hit a dead link usually leave rather than hunt for the right page.`);
+  } else if (internal.length) {
+    add('search', 'good', 0, 'Links all work', `${internal.length} checked, none broken.`);
+  }
+
+  // Stylesheets in the head block first paint
+  const headEnd = html.toLowerCase().indexOf('</head>');
+  const headHtml = html.slice(0, headEnd > 0 ? headEnd : 4000);
+  const blockingCss = (headHtml.match(/<link[^>]+rel=["']stylesheet["'][^>]*>/gi) || [])
+    .filter((t) => !/media=["']print|onload=/i.test(t)).length;
+  if (blockingCss > 4) {
+    add('speed', 'warn', 5, `${blockingCss} stylesheets load before anything appears`,
+      'Each one has to download before the browser paints a single pixel. Combining them is one of the cheapest speed wins available.');
+  }
+
   // ---- Checks that only make sense for this kind of site
   if (siteType === 'ecommerce') {
     if (!/"@type"\s*:\s*"(Product|Offer)"/i.test(html)) {
@@ -544,6 +615,14 @@ export async function auditWebsite(input, typeOverride = '') {
       'Hours are one of the most looked-for things on a local business site, and a common reason someone calls instead of just showing up.');
   }
 
+  const hasAnalytics = /googletagmanager|google-analytics|gtag\(|fbq\(|plausible|fathom|posthog/i.test(html);
+  if (!hasAnalytics && siteType !== 'portfolio') {
+    add('search', 'warn', 5, 'Nothing is measuring this site',
+      'No analytics of any kind is installed, so there is no way to tell how many people visit, what they look at, or whether anything you change actually helps. You are flying blind.');
+  } else if (hasAnalytics) {
+    add('search', 'good', 0, 'Traffic is being measured', "Analytics is installed, so the site's performance is visible.");
+  }
+
   // ---- Score
   const order = { bad: 0, warn: 1, good: 2 };
   let score = 0;
@@ -571,7 +650,7 @@ export async function auditWebsite(input, typeOverride = '') {
     html_kb: htmlKb,
     seconds: res.seconds,
     https: res.secure,
-    analytics: /googletagmanager|google-analytics|gtag\(|fbq\(|plausible|fathom|posthog/i.test(html),
+    analytics: hasAnalytics,
     js_rendered: isShell,
     categories,
   };
