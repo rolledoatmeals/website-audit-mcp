@@ -1,0 +1,35 @@
+{
+  "name": "website-audit-mcp",
+  "version": "1.0.0",
+  "main": "index.js",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "website-audit",
+    "seo",
+    "performance",
+    "claude"
+  ],
+  "author": "Zachary Shepelsky <zshepelsky@gmail.com> (https://zacharyshep.com)",
+  "license": "MIT",
+  "description": "An MCP server that audits any public website and reports what is costing its owner customers.",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^4.4.3"
+  },
+  "type": "module",
+  "bin": {
+    "website-audit-mcp": "index.js"
+  },
+  "files": [
+    "index.js",
+    "audit.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node index.js"
+  }
+}
