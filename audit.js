@@ -308,13 +308,24 @@ export async function auditWebsite(input, typeOverride = '') {
       'HTML plus scripts and stylesheets. Nothing bloated.');
   }
 
+  // An <img> inside a <picture> with a modern <source> is a fallback current
+  // browsers never download. Measuring it reports a problem the visitor does
+  // not actually have.
+  const fallbackOnly = new Set();
+  for (const m of html.matchAll(/<picture\b[^>]*>([\s\S]*?)<\/picture>/gi)) {
+    if (/<source[^>]+type=["']image\/(webp|avif)/i.test(m[1])) {
+      const fb = m[1].match(/<img[^>]+src=["']([^"']+)["']/i);
+      if (fb) fallbackOnly.add(fb[1]);
+    }
+  }
+
   const imgUrls = [
     ...[...html.matchAll(/<img[^>]+src=["']([^"']+)["']/gi)].map((m) => m[1]),
     ...[...html.matchAll(/<source[^>]+srcset=["']([^"', ]+)/gi)].map((m) => m[1]),
     ...[...html.matchAll(/url\((["']?)([^"')]+\.(?:jpg|jpeg|png|webp|avif))\1\)/gi)].map((m) => m[2]),
     ...[...html.matchAll(/(?:data-src|data-image|content)=["']([^"']+\.(?:jpg|jpeg|png|webp|avif)[^"']*)["']/gi)].map((m) => m[1]),
     ...[...html.matchAll(/https?:\/\/[^"'\s\\)]+\.(?:jpg|jpeg|png|webp|avif)/gi)].map((m) => m[0]),
-  ].map((u) => absolute(base, u)).filter(Boolean);
+  ].filter((u) => !fallbackOnly.has(u)).map((u) => absolute(base, u)).filter(Boolean);
   const imgs = await weigh(imgUrls, 8);
 
   if (imgs.heaviest.kb > 800) {
