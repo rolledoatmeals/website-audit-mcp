@@ -24,7 +24,7 @@ const PRIVATE_V4 = [
 
 function v4Private(ip) {
   const p = ip.split('.').map(Number);
-  if (p.length !== 4 || p.some((n) => Number.isNaN(n))) return true;
+  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
   const asInt = ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3];
   return PRIVATE_V4.some(([a, b, c, d, bits]) => {
     const base = ((a << 24) >>> 0) + (b << 16) + (c << 8) + d;
@@ -229,6 +229,13 @@ function detectType(html, visible) {
     auto: true,
   };
 }
+
+/**
+ * Internal helpers, exported only so the test suite can reach them.
+ * Kept under one namespace rather than exported individually, so the
+ * package's public API stays just auditWebsite().
+ */
+export const __test__ = { v4Private, v6Private, hostIsPublic, urlAllowed, absolute, detectType };
 
 export async function auditWebsite(input, typeOverride = '') {
   let target = String(input || '').trim();
