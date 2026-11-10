@@ -635,9 +635,12 @@ export async function auditWebsite(input, typeOverride = '') {
   // ---- Score
   const order = { bad: 0, warn: 1, good: 2 };
   let score = 0;
+  const totalWeight = Object.values(cats).reduce((sum, c) => sum + c.weight, 0);
   const categories = Object.entries(cats).map(([key, c]) => {
     const pct = Math.max(0, 100 - Math.min(100, (c.lost * 100) / Math.max(1, c.max)));
-    score += (c.weight * pct) / 100;
+    // Weights shift by site type and don't always sum to 100, so divide by
+    // the total. Otherwise a flawless portfolio tops out at 95 and a store can pass 100.
+    score += (c.weight * pct) / totalWeight;
     c.findings.sort((a, b) => order[a.level] - order[b.level]);
     return { key, label: c.label, pct: Math.round(pct), findings: c.findings };
   });
