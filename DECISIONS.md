@@ -132,7 +132,7 @@ network access or a fixture server, and are the obvious next thing to add.
 The audit is useful at the moment someone is already discussing a site, not as
 a separate destination they have to remember to visit. MCP puts it inside the
 tool the conversation is already happening in: Claude Code, Claude Desktop,
-Cursor, or anything else that speaks the protocol. `audit therecoveryoasis.com`
+Cursor, or anything else that speaks the protocol. `audit yourbusiness.com`
 in the middle of a chat, and the findings are in context for whatever comes next.
 
 A CLI would need the person to already be in a terminal and already know the

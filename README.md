@@ -5,12 +5,18 @@ An MCP server that audits any public website and reports, in plain English, what
 Ask your assistant to audit a site and you get a scored report back:
 
 ```
-audit therecoveryoasis.com
+audit yourbusiness.com
 ```
 
+A shortened example of what comes back:
+
 ```
-Website audit: https://www.therecoveryoasis.com/
+Website audit: https://www.yourbusiness.com/
 Score: 50/100 — 4 things on this page are costing you customers.
+
+Type: Local business — detected from LocalBusiness schema markup
+Platform: WordPress
+Page weight: 4310 KB (920 KB of that is HTML)
 
 Speed — 0%
   ✗ The HTML alone is 920 KB
@@ -61,6 +67,8 @@ claude mcp add website-audit -- node "$(pwd)/index.js"
 
 Then ask: *"audit example.com"*.
 
+The server exposes one tool, `audit_website(url, type?)`. `type` is optional (`local`, `ecommerce`, `portfolio` or `saas`); see below.
+
 ## It works out what kind of site it is
 
 A missing phone number is a serious finding for a body shop and a non-issue for a portfolio. So the tool works out whether it is looking at a local business, an online store, a portfolio, or a software product, and scores accordingly. It tells you what it decided and why:
@@ -109,10 +117,27 @@ The server fetches URLs you name, so it refuses anything that could reach a priv
 - Every redirect hop is revalidated, so a public URL cannot redirect into a private one
 - Downloads stop at 3 MB (the connection is dropped at the cap, not after), and each request has one deadline that covers the body as well as the headers
 
+## Tests
+
+```bash
+npm test
+```
+
+32 tests on Node's built-in runner, no extra dependencies and no network: the private-network guard, URL handling, site-type detection, scoring, and each finding against HTML fixtures in `test/fixtures`.
+
+The same rules also exist as a PHP port, which serves the web version of the tool. A parity test runs both engines on the same fixtures and fails if a score or any finding differs. It needs PHP and the port's `lib/audit.php` (set `AUDIT_PHP_ENGINE` to its path); without them it is skipped, not failed.
+
+## How it is put together
+
+- `audit.js`: the engine. Fetching, the network guard, every check, and scoring.
+- `index.js`: the MCP server, a thin wrapper that registers the one tool and formats the report as text.
+- `skill/`: the same server packaged as an installable Claude skill.
+- [`DECISIONS.md`](DECISIONS.md): why it works the way it does, including the scoring weights and the network guard.
+
 ## Built by
 
-[Zachary Shepelsky](https://zacharyshep.com) — AI operations and automation, Tampa FL.
+[Zachary Shepelsky](https://zacharyshep.com), business systems engineer, Tampa FL.
 
-The same engine runs as a web tool at [zacharyshep.com/audit](https://zacharyshep.com/audit).
+A PHP port of this engine runs as a web tool at [zacharyshep.com/audit](https://zacharyshep.com/audit).
 
 MIT licensed.
