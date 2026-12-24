@@ -1,15 +1,17 @@
 /**
  * Tests for the pure parts of the audit: the SSRF guard, URL handling,
- * and site-type detection. Nothing here touches the network, so the
- * suite runs offline and fast.
+ * site-type detection and the mixed-content rule, plus the download cap and
+ * timeout. Nothing here leaves this machine, so the suite runs offline. The
+ * cap and timeout tests talk to a throwaway server on 127.0.0.1.
  *
  * Uses node:test, built into Node 18+, so the package stays dependency-free.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { __test__ } from '../audit.js';
 
-const { v4Private, v6Private, urlAllowed, absolute, detectType } = __test__;
+const { v4Private, v6Private, urlAllowed, absolute, detectType, readCapped, get, insecureResources } = __test__;
 
 test('v4Private blocks the ranges that can reach a private network', () => {
   for (const ip of [
@@ -111,4 +113,173 @@ test('detectType reports why it decided, capped at three reasons', () => {
   const html = '<script>{"@type":"Product"}</script><a href="/cart/add">x</a>';
   const r = detectType(html, 'Add to cart. Proceed to checkout. $19.99 buy now.');
   assert.ok(r.why.length > 0 && r.why.length <= 3);
+});
+
+// ---- Mixed content
+
+test('insecureResources ignores ordinary links to http:// sites', () => {
+  // A link out to an old site is not something the page loads. Counting it
+  // used to cost any site with one such link 10 points.
+  const html = `
+    <a href="http://old-supplier.example/">Supplier</a>
+    <a class="btn" href="http://forum.example/t/1">Forum</a>
+    <link rel="canonical" href="http://example.com/">
+    <link rel="alternate" hreflang="es" href="http://example.com/es/">
+    <svg xmlns="http://www.w3.org/2000/svg"></svg>
+    <img data-src="http://lazy.example/a.png" src="/a.png">
+    <form action="http://example.com/send"></form>`;
+  assert.deepEqual(insecureResources(html), []);
+});
+
+test('insecureResources counts files the page actually loads over http', () => {
+  const html = `
+    <script async src="http://cdn.example/a.js"></script>
+    <img alt="x" src="http://img.example/a.png">
+    <iframe src="http://embed.example/map"></iframe>
+    <video src="http://media.example/a.mp4"></video>
+    <audio src="http://media.example/a.mp3"></audio>
+    <source src="http://media.example/b.mp4">
+    <embed src="http://media.example/c.swf">
+    <link rel="stylesheet" href="http://cdn.example/a.css">
+    <link href="http://cdn.example/favicon.ico" rel="shortcut icon">
+    <link rel="preload" as="font" href="http://cdn.example/a.woff2">
+    <img src="/ok.png" srcset="http://img.example/a-2x.png 2x, https://img.example/a-3x.png 3x">`;
+  assert.deepEqual(insecureResources(html).sort(), [
+    'http://cdn.example/a.css',
+    'http://cdn.example/a.js',
+    'http://cdn.example/a.woff2',
+    'http://cdn.example/favicon.ico',
+    'http://embed.example/map',
+    'http://img.example/a-2x.png',
+    'http://img.example/a.png',
+    'http://media.example/a.mp3',
+    'http://media.example/a.mp4',
+    'http://media.example/b.mp4',
+    'http://media.example/c.swf',
+  ]);
+});
+
+test('insecureResources counts a repeated file once and leaves https alone', () => {
+  const html = `
+    <img src="http://img.example/a.png"><img src="http://img.example/a.png">
+    <img src="https://img.example/b.png"><script src="//cdn.example/c.js"></script>`;
+  assert.deepEqual(insecureResources(html), ['http://img.example/a.png']);
+});
+
+// ---- Download cap and timeout
+//
+// get() refuses 127.0.0.1, which is the point of it, so these tests cannot go
+// through the front door. Two seams are used instead, and neither is reachable
+// from auditWebsite() or the MCP tool:
+//   - readCapped(res, maxBytes) takes any Response, so the cap can be tested
+//     with no server at all.
+//   - get() takes the address check as a third argument, defaulting to
+//     urlAllowed. Only these tests pass one, and theirs allows 127.0.0.1 only.
+
+const loopbackOnly = async (u) => new URL(u).hostname === '127.0.0.1';
+
+/** Start a server on a random local port and hand back its address. */
+async function serve(t, handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test('readCapped stops at the cap and cancels the rest', async () => {
+  let pulls = 0;
+  let cancelled = false;
+  // An endless body. Reading all of it, as the old code did, never finishes.
+  const stream = new ReadableStream({
+    pull(c) { pulls++; c.enqueue(new Uint8Array(1000).fill(97)); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const r = await readCapped(new Response(stream), 2500);
+  assert.equal(r.bytes, 2500);
+  assert.equal(r.buf.byteLength, 2500);
+  assert.equal(r.truncated, true);
+  assert.equal(cancelled, true, 'the stream should be cancelled, not left running');
+  assert.ok(pulls <= 4, `read ${pulls} chunks for a 2500 byte cap`);
+});
+
+test('readCapped returns a short body whole', async () => {
+  const r = await readCapped(new Response('hello'), 2500);
+  assert.equal(new TextDecoder().decode(r.buf), 'hello');
+  assert.equal(r.bytes, 5);
+  assert.equal(r.truncated, false);
+});
+
+test('get stops downloading once the cap is reached', async (t) => {
+  let sent = 0;
+  let closedEarly = false;
+  const base = await serve(t, (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    // Keeps sending until the client hangs up.
+    const tick = setInterval(() => { sent += 65536; res.write(Buffer.alloc(65536, 'a')); }, 2);
+    res.on('close', () => { closedEarly = true; clearInterval(tick); });
+  });
+  const r = await get(base + '/', { maxBytes: 100_000, timeout: 5000 }, loopbackOnly);
+  assert.ok(r, 'a capped download is still a successful one');
+  assert.equal(r.status, 200);
+  assert.equal(r.bytes, 100_000);
+  assert.equal(r.body.length, 100_000);
+  assert.equal(r.truncated, true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(closedEarly, true, 'the connection should be dropped at the cap');
+  assert.ok(sent < 20_000_000, `server sent ${sent} bytes for a 100 KB cap`);
+});
+
+test('get gives up on a server that sends headers and then drips the body', async (t) => {
+  const base = await serve(t, (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    const tick = setInterval(() => res.write('a'), 20);
+    res.on('close', () => clearInterval(tick));
+  });
+  const started = Date.now();
+  const r = await get(base + '/', { timeout: 300 }, loopbackOnly);
+  const took = Date.now() - started;
+  assert.equal(r, null);
+  assert.ok(took < 2000, `took ${took} ms against a 300 ms deadline`);
+});
+
+test('get returns null, rather than throwing, when the body breaks off', async (t) => {
+  const base = await serve(t, (req, res) => {
+    res.writeHead(200, { 'content-length': '5000' });
+    res.write('only the start');
+    setTimeout(() => res.destroy(), 20);
+  });
+  assert.equal(await get(base + '/', { timeout: 2000 }, loopbackOnly), null);
+});
+
+test('get reads an ordinary page in full', async (t) => {
+  const base = await serve(t, (req, res) => res.end('<h1>hi</h1>'));
+  const r = await get(base + '/', {}, loopbackOnly);
+  assert.equal(r.body, '<h1>hi</h1>');
+  assert.equal(r.bytes, 11);
+  assert.equal(r.truncated, false);
+});
+
+test('get still revalidates every redirect hop', async (t) => {
+  let hits = 0;
+  const target = await serve(t, (req, res) => { hits++; res.end('secret'); });
+  const base = await serve(t, (req, res) => {
+    res.writeHead(302, { location: target + '/' });
+    res.end();
+  });
+  // Allow only the first server. The redirect target must be refused.
+  const firstOnly = async (u) => u.startsWith(base);
+  assert.equal(await get(base + '/', {}, firstOnly), null);
+  assert.equal(hits, 0, 'the refused hop must never be requested');
+});
+
+test('get refuses a local address unless a test says otherwise', async (t) => {
+  let hits = 0;
+  const base = await serve(t, (req, res) => { hits++; res.end('x'); });
+  // No third argument: this is the path every real audit takes.
+  assert.equal(await get(base + '/'), null);
+  assert.equal(await get('http://127.0.0.1/'), null);
+  assert.equal(hits, 0);
 });

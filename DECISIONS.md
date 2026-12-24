@@ -74,11 +74,43 @@ Requests cap at 3 MB and time out at 12 seconds, and only a sample of internal
 links and assets is weighed. The tool is meant to return a useful answer in the
 time a person will wait, not a perfect one eventually.
 
+Both limits are enforced while the body is being read. The body is read as a
+stream and the connection is dropped once the cap is reached, so a huge file
+costs 3 MB of download and no more. The deadline runs from the start of each
+request until its body is finished (each redirect hop gets its own), so a
+server that sends headers quickly and then drips the body cannot hold an audit
+open. A page cut off at the cap is audited on the part that arrived.
+
+## Mixed content means files the page loads
+
+An HTTPS page is only marked down for `http://` addresses it actually
+downloads: `src` on scripts, images, iframes, media and embeds, `srcset`
+candidates, and `<link>` tags whose `rel` is a stylesheet, icon, preload or
+manifest. An ordinary `<a href="http://...">` to someone else's old site is a
+link, not a resource. Browsers do not warn about it, and an earlier version
+that counted it took 10 points off sites with nothing wrong.
+
+## Two copies of the rules, checked against each other
+
+The same rules also exist as a PHP port behind the web version, because that
+host runs PHP and has no Node. `test/parity.test.js` runs both engines on the
+HTML files in `test/fixtures/` with an identical canned network and fails if a
+score or finding differs. Known wording differences are listed in that file by
+name, so they stay visible. The check is skipped when PHP or the PHP file is
+not present.
+
 ## Internals exported under `__test__`
 
 The pure helpers are exported as a single `__test__` object rather than
-individually, so the package's public API stays exactly one function,
-`auditWebsite()`, while the test suite can still reach the parts worth testing.
+individually, so the package's public API stays one function, `auditWebsite()`,
+plus the `SITE_TYPES` list it accepts, while the test suite can still reach the
+parts worth testing.
+
+Two of those internals take an extra argument that only tests pass: `get()`
+takes the address check (so the cap and timeout can be tested against a local
+server), and `runAudit()` takes the fetcher (so the parity check can run
+offline). `auditWebsite()` passes neither through, so nothing a caller or the
+MCP tool sends can replace the address check.
 
 ## What the tests cover, and what they do not
 

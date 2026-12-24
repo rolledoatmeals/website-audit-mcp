@@ -11,11 +11,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { auditWebsite } from './audit.js';
+import { createRequire } from 'node:module';
+import { auditWebsite, SITE_TYPES } from './audit.js';
+
+// The version lives in package.json and nowhere else, so a release cannot
+// ship with the server announcing the previous number.
+const { version } = createRequire(import.meta.url)('./package.json');
 
 const server = new McpServer({
   name: 'website-audit',
-  version: '1.0.0',
+  version,
 });
 
 const MARK = { bad: '✗', warn: '!', good: '✓' };
@@ -66,7 +71,7 @@ server.registerTool(
         .max(300)
         .describe('The website address to audit, for example "example.com" or "https://example.com".'),
       type: z
-        .enum(['local', 'ecommerce', 'portfolio', 'saas'])
+        .enum(SITE_TYPES)
         .optional()
         .describe(
           'What kind of site this is, which changes what counts as a problem. ' +

@@ -107,7 +107,7 @@ The server fetches URLs you name, so it refuses anything that could reach a priv
 - HTTP and HTTPS only, ports 80 and 443 only
 - DNS is resolved and private, loopback, link-local, and reserved ranges are rejected
 - Every redirect hop is revalidated, so a public URL cannot redirect into a private one
-- Response bodies are capped and all requests time out
+- Downloads stop at 3 MB (the connection is dropped at the cap, not after), and each request has one deadline that covers the body as well as the headers
 
 ## Built by
 

@@ -67,59 +67,106 @@ async function urlAllowed(raw) {
   return hostIsPublic(u.hostname);
 }
 
-/** Fetch with per-hop revalidation, so a redirect cannot escape to a private host. */
-async function get(url, { method = 'GET', timeout = 12000, maxBytes = 3_000_000 } = {}) {
+/**
+ * Read a response body, stopping at maxBytes. The stream is cancelled the
+ * moment the cap is reached, so an enormous file costs at most maxBytes of
+ * download rather than all of it.
+ */
+async function readCapped(res, maxBytes) {
+  if (!res.body) return { buf: new Uint8Array(0), bytes: 0, truncated: false };
+  const reader = res.body.getReader();
+  const chunks = [];
+  let bytes = 0;
+  let truncated = false;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const room = maxBytes - bytes;
+    if (value.byteLength > room) {
+      if (room > 0) chunks.push(value.subarray(0, room));
+      bytes = maxBytes;
+      truncated = true;
+      break;
+    }
+    chunks.push(value);
+    bytes += value.byteLength;
+  }
+  // Stops the download. Without this the rest keeps arriving in the background.
+  if (truncated) await reader.cancel().catch(() => {});
+  const buf = new Uint8Array(bytes);
+  let at = 0;
+  for (const c of chunks) { buf.set(c, at); at += c.byteLength; }
+  return { buf, bytes, truncated };
+}
+
+/**
+ * Fetch with per-hop revalidation, so a redirect cannot escape to a private host.
+ *
+ * `allowed` is the address check run before every hop. It exists as a
+ * parameter only so the tests can aim this at a local server; nothing in the
+ * audit or the MCP tool passes it, so production always uses urlAllowed.
+ */
+async function get(url, { method = 'GET', timeout = 12000, maxBytes = 3_000_000 } = {}, allowed = urlAllowed) {
   let current = url;
   for (let hop = 0; hop < 5; hop++) {
-    if (!(await urlAllowed(current))) return null;
+    if (!(await allowed(current))) return null;
+    // One deadline per hop, covering the body as well as the headers. A server
+    // that answers quickly and then drips the body would otherwise hang the audit.
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeout);
     const started = Date.now();
-    let res;
     try {
-      res = await fetch(current, {
+      const res = await fetch(current, {
         method,
         redirect: 'manual',
         signal: ac.signal,
         headers: { 'user-agent': UA, accept: '*/*' },
       });
+      const seconds = (Date.now() - started) / 1000;
+
+      if (res.status >= 300 && res.status < 400) {
+        // The body of a redirect is never read, so release the connection.
+        if (res.body) await res.body.cancel().catch(() => {});
+        const loc = res.headers.get('location');
+        if (!loc) return null;
+        current = new URL(loc, current).toString();
+        continue;
+      }
+
+      let body = '';
+      let bytes = Number(res.headers.get('content-length') || 0);
+      let truncated = false;
+
+      if (method !== 'HEAD') {
+        const read = await readCapped(res, maxBytes);
+        body = new TextDecoder('utf-8', { fatal: false }).decode(read.buf);
+        bytes = read.bytes;
+        truncated = read.truncated;
+      } else if (!bytes) {
+        // Some servers omit content-length on HEAD. Measure with a capped GET,
+        // which runs on its own deadline, so this one is finished.
+        clearTimeout(timer);
+        const g = await get(current, { method: 'GET', timeout: 8000, maxBytes: 1_500_000 }, allowed);
+        bytes = g ? g.bytes : 0;
+      }
+
+      return {
+        url: current,
+        status: res.status,
+        headers: res.headers,
+        body,
+        bytes,
+        truncated,
+        seconds: Math.round(seconds * 100) / 100,
+        secure: new URL(current).protocol === 'https:',
+      };
     } catch {
-      clearTimeout(timer);
+      // Unreachable, timed out, or the body broke off part way. All the same
+      // answer to the caller: this request did not work.
       return null;
+    } finally {
+      clearTimeout(timer);
     }
-    clearTimeout(timer);
-
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get('location');
-      if (!loc) return null;
-      current = new URL(loc, current).toString();
-      continue;
-    }
-
-    const seconds = (Date.now() - started) / 1000;
-    let body = '';
-    let bytes = Number(res.headers.get('content-length') || 0);
-
-    if (method !== 'HEAD') {
-      const buf = await res.arrayBuffer();
-      const sliced = buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf;
-      body = new TextDecoder('utf-8', { fatal: false }).decode(sliced);
-      bytes = buf.byteLength;
-    } else if (!bytes) {
-      // Some servers omit content-length on HEAD. Measure with a capped GET.
-      const g = await get(current, { method: 'GET', timeout: 8000, maxBytes: 1_500_000 });
-      bytes = g ? g.bytes : 0;
-    }
-
-    return {
-      url: current,
-      status: res.status,
-      headers: res.headers,
-      body,
-      bytes,
-      seconds: Math.round(seconds * 100) / 100,
-      secure: new URL(current).protocol === 'https:',
-    };
   }
   return null;
 }
@@ -133,12 +180,12 @@ function absolute(base, rel) {
   }
 }
 
-async function weigh(urls, limit) {
+async function weigh(urls, limit, fetcher) {
   let total = 0;
   let heaviest = { kb: 0, url: '' };
   const list = [...new Set(urls)].slice(0, limit);
   const results = await Promise.all(
-    list.map((u) => get(u, { method: 'HEAD', timeout: 6000 }).catch(() => null))
+    list.map((u) => fetcher(u, { method: 'HEAD', timeout: 6000 }).catch(() => null))
   );
   results.forEach((r, i) => {
     if (!r || r.status !== 200 || !r.bytes) return;
@@ -167,7 +214,6 @@ const PLATFORMS = [
   ['WordPress', /\/wp-content\/|\/wp-includes\//i],
 ];
 
-
 const TYPE_LABELS = {
   local: 'Local business',
   ecommerce: 'Online store',
@@ -175,13 +221,46 @@ const TYPE_LABELS = {
   saas: 'Software or app',
 };
 
+/** The site types the audit knows. The one list everything else reads from. */
+export const SITE_TYPES = Object.keys(TYPE_LABELS);
+
+/**
+ * Mixed content: http:// files that an HTTPS page actually loads. Only tags
+ * that fetch something count. An ordinary <a href="http://..."> is a link to
+ * another site, not a resource, and browsers do not warn about it.
+ *
+ * Kept in step with audit_insecure_resources() in the PHP copy.
+ */
+function insecureResources(html) {
+  const found = new Set();
+  const keep = (u) => {
+    const v = u.trim();
+    if (/^http:\/\//i.test(v)) found.add(v);
+  };
+  for (const m of html.matchAll(/<(?:script|img|iframe|video|audio|source|embed|track)\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi)) {
+    keep(m[1]);
+  }
+  // A <link> only loads its href for some rel values. rel="canonical" or
+  // rel="alternate" pointing at http:// is not a download.
+  for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+    const rel = tag.match(/\srel\s*=\s*["']([^"']*)["']/i)?.[1] || '';
+    if (!/\b(stylesheet|icon|preload|modulepreload|manifest)\b/i.test(rel)) continue;
+    const href = tag.match(/\shref\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (href) keep(href);
+  }
+  for (const m of html.matchAll(/<(?:img|source)\b[^>]*?\ssrcset\s*=\s*["']([^"']+)["']/gi)) {
+    for (const candidate of m[1].split(',')) keep(candidate.trim().split(/\s+/)[0]);
+  }
+  return [...found];
+}
+
 /**
  * Work out what kind of site this is. The same finding means different
  * things depending: a missing phone number is fatal for a body shop and
  * irrelevant for a portfolio.
  */
 function detectType(html, visible) {
-  const scores = { local: 0, ecommerce: 0, portfolio: 0, saas: 0 };
+  const scores = Object.fromEntries(SITE_TYPES.map((t) => [t, 0]));
   const why = [];
   const bump = (k, n, reason) => { scores[k] += n; if (reason) why.push(reason); };
 
@@ -235,14 +314,26 @@ function detectType(html, visible) {
  * Kept under one namespace rather than exported individually, so the
  * package's public API stays just auditWebsite().
  */
-export const __test__ = { v4Private, v6Private, hostIsPublic, urlAllowed, absolute, detectType };
+export const __test__ = {
+  v4Private, v6Private, hostIsPublic, urlAllowed, absolute, detectType,
+  readCapped, get, insecureResources, runAudit,
+};
 
 export async function auditWebsite(input, typeOverride = '') {
+  return runAudit(input, typeOverride, get);
+}
+
+/**
+ * The audit itself. Every network request goes through `fetcher`, which is
+ * always get() in production. The parity test passes a canned one instead, so
+ * the same HTML can be scored offline here and by the PHP copy and compared.
+ */
+async function runAudit(input, typeOverride, fetcher) {
   let target = String(input || '').trim();
   if (!target) return { error: 'Give me a website address to look at.' };
   if (!/^https?:\/\//i.test(target)) target = 'https://' + target;
 
-  const res = await get(target);
+  const res = await fetcher(target);
   if (!res) return { error: "Couldn't reach that site. Check the address and try again." };
   if (res.status >= 400) {
     return { error: `The site answered with an error (HTTP ${res.status}). That alone is worth fixing.` };
@@ -262,7 +353,7 @@ export async function auditWebsite(input, typeOverride = '') {
     design: { label: 'How current it looks', weight: 12, max: 20, lost: 0, findings: [] },
   };
   const add = (cat, level, cost, title, detail) => {
-    cats[cat].findings.push({ level, title, detail });
+    cats[cat].findings.push({ level, title, detail, cost });
     cats[cat].lost += cost;
   };
 
@@ -275,10 +366,9 @@ export async function auditWebsite(input, typeOverride = '') {
   const isShell = visible.length < 600 && scriptSrcs > 0;
 
   // ---- What kind of site is this?
-  const validTypes = ['local', 'ecommerce', 'portfolio', 'saas'];
   const detected = detectType(html, visible);
   let siteType = detected.type;
-  if (validTypes.includes(typeOverride)) {
+  if (SITE_TYPES.includes(typeOverride)) {
     siteType = typeOverride;
     detected.auto = false;
   }
@@ -293,7 +383,7 @@ export async function auditWebsite(input, typeOverride = '') {
   // ---- Speed
   const assetUrls = [...html.matchAll(/<(?:script[^>]+src|link[^>]+href)=["']([^"']+\.(?:js|css)[^"']*)["']/gi)]
     .map((m) => absolute(base, m[1])).filter(Boolean);
-  const assets = await weigh(assetUrls, 10);
+  const assets = await weigh(assetUrls, 10, fetcher);
   const totalKb = htmlKb + assets.total;
 
   if (htmlKb > 700) {
@@ -333,7 +423,7 @@ export async function auditWebsite(input, typeOverride = '') {
     ...[...html.matchAll(/(?:data-src|data-image|content)=["']([^"']+\.(?:jpg|jpeg|png|webp|avif)[^"']*)["']/gi)].map((m) => m[1]),
     ...[...html.matchAll(/https?:\/\/[^"'\s\\)]+\.(?:jpg|jpeg|png|webp|avif)/gi)].map((m) => m[0]),
   ].filter((u) => !fallbackOnly.has(u)).map((u) => absolute(base, u)).filter(Boolean);
-  const imgs = await weigh(imgUrls, 8);
+  const imgs = await weigh(imgUrls, 8, fetcher);
 
   if (imgs.heaviest.kb > 800) {
     add('speed', 'bad', 12, `One image on this page is ${(imgs.heaviest.kb / 1024).toFixed(1)} MB`,
@@ -409,10 +499,10 @@ export async function auditWebsite(input, typeOverride = '') {
       'With no Open Graph tags, sharing this on Facebook or in a text message shows a bare link instead of a title and picture.');
   }
 
-  const robots = await get(origin + '/robots.txt', { timeout: 6000, maxBytes: 20000 });
+  const robots = await fetcher(origin + '/robots.txt', { timeout: 6000, maxBytes: 20000 });
   let sitemapOk = !!(robots && robots.status === 200 && /sitemap/i.test(robots.body));
   if (!sitemapOk) {
-    const sm = await get(origin + '/sitemap.xml', { method: 'HEAD', timeout: 6000 });
+    const sm = await fetcher(origin + '/sitemap.xml', { method: 'HEAD', timeout: 6000 });
     sitemapOk = !!(sm && sm.status === 200);
   }
   if (!sitemapOk) {
@@ -523,10 +613,7 @@ export async function auditWebsite(input, typeOverride = '') {
   // downgrade these, which is a common cause of "not secure" warnings on
   // sites whose owners believe SSL is sorted.
   if (res.secure) {
-    const mixed = [...html.matchAll(/(?:src|href)=["'](http:\/\/[^"']+)["']/gi)]
-      .map((m) => m[1])
-      .filter((u) => !/\.(xml|txt)$/i.test(u) && !u.includes('schema.org') && !u.includes('www.w3.org'));
-    const n = new Set(mixed).size;
+    const n = insecureResources(html).length;
     if (n) {
       add('contact', 'bad', 10, `${n} insecure resource${n === 1 ? '' : 's'} on a secure page`,
         'The page loads over HTTPS but pulls files over plain HTTP. Browsers block those or drop the padlock, so visitors can see a security warning on a site you believe is secure.');
@@ -537,7 +624,7 @@ export async function auditWebsite(input, typeOverride = '') {
   // authority and leaves visitors on the insecure copy.
   if (res.secure) {
     const host = new URL(base).hostname;
-    const plain = await get(`http://${host}/`, { method: 'HEAD', timeout: 8000 });
+    const plain = await fetcher(`http://${host}/`, { method: 'HEAD', timeout: 8000 });
     if (plain && plain.status === 200 && !plain.secure) {
       add('search', 'warn', 5, 'The insecure address still works',
         `http://${host} loads without redirecting to the secure version. Google treats the two as separate sites, which splits your ranking between them.`);
@@ -547,7 +634,7 @@ export async function auditWebsite(input, typeOverride = '') {
   // Favicon
   let hasIcon = /<link[^>]+rel=["'][^"']*icon/i.test(html);
   if (!hasIcon) {
-    const ico = await get(origin + '/favicon.ico', { method: 'HEAD', timeout: 5000 });
+    const ico = await fetcher(origin + '/favicon.ico', { method: 'HEAD', timeout: 5000 });
     hasIcon = !!(ico && ico.status === 200);
   }
   if (!hasIcon) {
@@ -567,7 +654,7 @@ export async function auditWebsite(input, typeOverride = '') {
       })
   )].slice(0, 6);
   const linkResults = await Promise.all(
-    internal.map((u) => get(u, { method: 'HEAD', timeout: 6000 }).catch(() => null))
+    internal.map((u) => fetcher(u, { method: 'HEAD', timeout: 6000 }).catch(() => null))
   );
   const broken = internal.filter((_, i) => linkResults[i] && linkResults[i].status >= 400);
   if (broken.length) {
@@ -595,10 +682,6 @@ export async function auditWebsite(input, typeOverride = '') {
         'Without product schema, Google cannot show your price, availability or rating in results. Competitors who have it take up more of the page.');
     } else {
       add('search', 'good', 0, 'Product data is marked up', 'Google can show price and availability in search results.');
-    }
-    if (!/\b(free shipping|returns|refund|money[- ]back|secure checkout|satisfaction guarantee)\b/i.test(visible)) {
-      add('copy', 'warn', 4, 'No shipping or returns reassurance',
-        'Shoppers look for returns, shipping and guarantee wording before entering a card. Not finding it is a common reason carts get abandoned.');
     }
   }
   if (siteType === 'saas') {
@@ -641,6 +724,12 @@ export async function auditWebsite(input, typeOverride = '') {
     // Weights shift by site type and don't always sum to 100, so divide by
     // the total. Otherwise a flawless portfolio tops out at 95 and a store can pass 100.
     score += (c.weight * pct) / totalWeight;
+    // Each finding's cost inside its category, as points of the overall score, so a report can
+    // say which fix is worth the most. A category cannot lose more than its maximum.
+    c.findings = c.findings.map(({ cost, ...f }) => ({
+      ...f,
+      points: Math.round((Math.min(cost, c.max) / Math.max(1, c.max)) * c.weight * 100 / totalWeight),
+    }));
     c.findings.sort((a, b) => order[a.level] - order[b.level]);
     return { key, label: c.label, pct: Math.round(pct), findings: c.findings };
   });
@@ -664,6 +753,7 @@ export async function auditWebsite(input, typeOverride = '') {
     https: res.secure,
     analytics: hasAnalytics,
     js_rendered: isShell,
+    preview: { title: [...title].slice(0, 200).join(''), description: [...desc].slice(0, 400).join('') },
     categories,
   };
 }
